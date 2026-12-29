@@ -106,6 +106,7 @@ fun IconTile(@DrawableRes icon: Int? = null, emoji: String? = null, size: Int = 
 fun DisclosureLink(text: String, open: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
+            .focusRing(8.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -181,7 +182,7 @@ fun FilledField(
             unfocusedIndicatorColor = Color.Transparent,
             disabledIndicatorColor = Color.Transparent,
         ),
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().dpadCanLeave(),
     )
 }
 
