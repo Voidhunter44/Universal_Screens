@@ -1101,7 +1101,8 @@ fun ConnectScreen(
             DisclosureLink("Tune this app", open = false, onClick = onOpenTune)
         }
         if (showAdvanced) {
-            GroupedCard(Modifier.revealOnAppear()) {
+            // already open without a camera, don't scroll the title away
+            GroupedCard(if (camera) Modifier.revealOnAppear() else Modifier) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionLabel("Connect by address")
                     FilledField(
