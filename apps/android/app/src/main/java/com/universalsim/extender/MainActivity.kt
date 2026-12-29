@@ -769,11 +769,17 @@ fun ConnectionStatusScreen(
 
             Spacer(Modifier.height(28.dp))
             when (phase) {
-                ConnectPhase.CONNECTING -> OutlinedButton(onClick = onCancel) { Text("Cancel") }
+                ConnectPhase.CONNECTING -> OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier.focusRequester(rememberTvFocus()).focusRing(50.dp),
+                ) { Text("Cancel") }
                 ConnectPhase.FAILED -> {
-                    Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text(failureButtons.retry) }
+                    Button(
+                        onClick = onRetry,
+                        modifier = Modifier.fillMaxWidth().focusRequester(rememberTvFocus()).focusRing(50.dp),
+                    ) { Text(failureButtons.retry) }
                     Spacer(Modifier.height(10.dp))
-                    OutlinedButton(onClick = onHome, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onHome, modifier = Modifier.fillMaxWidth().focusRing(50.dp)) {
                         Text(failureButtons.home)
                     }
                 }
@@ -1109,6 +1115,7 @@ fun ConnectScreen(
                         value = addr,
                         onValueChange = { addr = it },
                         placeholder = "Computer (ip:port)",
+                        modifier = Modifier.focusRequester(rememberTvFocus()),
                         leading = R.drawable.sym_lan,
                         keyboardType = KeyboardType.Uri,
                         trailing = if (!camera) null else ({
@@ -1328,7 +1335,8 @@ fun ModePickerScreen(addr: String, onPick: (Mode, Boolean) -> Unit, onBack: () -
         val modes = if (tv) listOf(Mode.VIEWER, Mode.SECOND_SCREEN)
             else listOf(Mode.CLICKER, Mode.TRACKPAD, Mode.VIEWER, Mode.FULL_CONTROL)
         modes.forEach { m ->
-            ModeOption(m) { onPick(m, rememberChoice) }
+            val first = if (tv && m == modes.first()) Modifier.focusRequester(rememberTvFocus()) else Modifier
+            ModeOption(m, first) { onPick(m, rememberChoice) }
         }
 
         if (!tv) DisclosureLink("More options", open = showMore, onClick = { showMore = !showMore })
@@ -1361,8 +1369,8 @@ fun ModePickerScreen(addr: String, onPick: (Mode, Boolean) -> Unit, onBack: () -
 /** One selectable mode: a white card with the mode's orange symbol in its tinted
  *  tile, title and subtitle, and a faint chevron: the iOS `ModeOption`. */
 @Composable
-private fun ModeOption(mode: Mode, onClick: () -> Unit) {
-    GroupedCard(Modifier.focusRing()) {
+private fun ModeOption(mode: Mode, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    GroupedCard(modifier.focusRing()) {
         Row(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
