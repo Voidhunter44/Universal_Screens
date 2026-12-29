@@ -120,7 +120,7 @@ pub(crate) unsafe fn grab_region_bgra(
 
 /// Composite the current mouse cursor into `hdc` (whose origin maps to the
 /// captured region's top-left at virtual-screen `left`/`top`). No-op if hidden.
-unsafe fn draw_cursor(hdc: HDC, left: i32, top: i32) {
+pub(crate) unsafe fn draw_cursor(hdc: HDC, left: i32, top: i32) {
     let mut ci = CURSORINFO {
         cbSize: std::mem::size_of::<CURSORINFO>() as u32,
         ..Default::default()

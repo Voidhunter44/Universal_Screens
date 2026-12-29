@@ -24,6 +24,7 @@ use openh264::encoder::{
 };
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 use openh264::OpenH264API;
+use crate::stream_hw::Pipeline;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -40,6 +41,9 @@ const BITRATE_BPS: u32 = 12_000_000;
 /// Cap the encoded long side: a phone doesn't need a full 1080p+ desktop, and a
 /// smaller frame keeps the software encoder real-time.
 const MAX_ENCODE_LONG_SIDE: u32 = 1280;
+/// The GPU path has room for more: 60 fps, up to 4K if the client asks.
+const HW_FPS: u32 = 60;
+const HW_MAX_LONG_SIDE: u32 = 3840;
 
 /// Capture + encode + stream a screen down `stream` until `stop` is set or the
 /// client disconnects. `extend` streams a secondary/virtual monitor (the phone as
@@ -60,8 +64,10 @@ pub(crate) fn run(
     focus: Option<Arc<Watcher>>,
     place: &Placement,
     follows: bool,
+    client_long_side: u32,
 ) {
-    if let Err(e) = run_inner(stream, stop, extend, focus.as_deref(), place, follows) {
+    let max_hw = client_long_side.clamp(MAX_ENCODE_LONG_SIDE, HW_MAX_LONG_SIDE);
+    if let Err(e) = run_inner(stream, stop, extend, focus.as_deref(), place, follows, max_hw) {
         extender_host_ui::log::warn(format_args!("screen stream ended: {e}"));
     }
 }
@@ -102,6 +108,7 @@ fn run_inner(
     focus: Option<&Watcher>,
     place: &Placement,
     follows: bool,
+    max_hw: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let region = capture_region(extend);
     // Learn the display size from a first capture; H.264 needs even dimensions.
@@ -115,6 +122,25 @@ fn run_inner(
     if src_w == 0 || src_h == 0 {
         return Err("empty display".into());
     }
+    // The captured screen in screen pixels: the primary sits at the origin.
+    let screen = (0.0, 0.0, f64::from(cap_w), f64::from(cap_h));
+
+    if std::env::var_os("SCREENS_SOFTWARE_ENCODER").is_none() {
+        let out = extender_h264::encode_dims(src_w, src_h, max_hw);
+        match start_hardware((left, top), (src_w, src_h), out) {
+            Ok((pipeline, first)) => {
+                extender_host_ui::log::line(format_args!(
+                    "hardware encoder: {}x{} at {HW_FPS} fps",
+                    out.0, out.1
+                ));
+                return run_hardware(stream, stop, pipeline, first, out, focus, screen, follows);
+            }
+            Err(e) => extender_host_ui::log::line(format_args!(
+                "no hardware encoder ({e}), using the software one"
+            )),
+        }
+    }
+
     // Downscale large desktops before encoding — a phone screen doesn't need full
     // res, and it keeps the software encoder smooth. The virtual desktop itself is
     // unchanged; only the stream is scaled.
@@ -140,24 +166,13 @@ fn run_inner(
     let mut pts: i64 = 0;
     let frame_dur = Duration::from_millis(u64::from(1000 / FPS));
     let mut scratch = extender_h264::Scratch::new();
-    // The captured screen in screen pixels: the primary sits at the origin.
-    let screen = (0.0, 0.0, f64::from(cap_w), f64::from(cap_h));
     let mut sent_focus: Option<Message> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
 
         if let (true, Some(watch)) = (started, focus) {
-            let now = Message::focus_on(watch.latest(), screen);
-            if sent_focus.as_ref() != Some(&now) {
-                protocol::write_framed(&mut out, &now)?;
-                out.flush()?;
-                sent_focus = Some(now);
-            }
-            if watch.take_keyboard_request() {
-                protocol::write_framed(&mut out, &Message::OpenKeyboard)?;
-                out.flush()?;
-            }
+            send_focus(&mut out, watch, screen, &mut sent_focus)?;
         }
 
         let Some((cw, ch, bgra)) = capture(region) else {
@@ -217,6 +232,110 @@ fn run_inner(
         out.flush()?;
         pts += 1;
 
+        if let Some(rem) = frame_dur.checked_sub(t0.elapsed()) {
+            thread::sleep(rem);
+        }
+    }
+    Ok(())
+}
+
+fn send_focus(
+    out: &mut BufWriter<Conn>,
+    watch: &Watcher,
+    screen: (f64, f64, f64, f64),
+    sent: &mut Option<Message>,
+) -> std::io::Result<()> {
+    let now = Message::focus_on(watch.latest(), screen);
+    if sent.as_ref() != Some(&now) {
+        protocol::write_framed(out, &now)?;
+        out.flush()?;
+        *sent = Some(now);
+    }
+    if watch.take_keyboard_request() {
+        protocol::write_framed(out, &Message::OpenKeyboard)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+/// Set up the GPU pipeline and wait for its first keyframe, so anything broken
+/// shows up before the client has been sent a thing.
+fn start_hardware(
+    (left, top): (i32, i32),
+    src: (u32, u32),
+    out: (u32, u32),
+) -> Result<(Pipeline, extender_h264::Split), Box<dyn std::error::Error>> {
+    // about 0.1 bit per pixel: 12 Mbit at 1080p60
+    let bitrate = (out.0 * out.1 / 10).saturating_mul(HW_FPS).clamp(8_000_000, 40_000_000);
+    let mut pipeline = Pipeline::new(left, top, src, out, HW_FPS, bitrate)?;
+    for _ in 0..HW_FPS {
+        if let Some(data) = pipeline.next_frame(true)? {
+            let mut split = extender_h264::split_annex_b(&data);
+            if split.keyframe && split.parameter_sets.is_empty() {
+                if let Some(header) = pipeline.sequence_header() {
+                    split.parameter_sets = extender_h264::split_annex_b(&header).parameter_sets;
+                }
+            }
+            if split.keyframe && !split.parameter_sets.is_empty() {
+                return Ok((pipeline, split));
+            }
+        }
+        thread::sleep(Duration::from_millis(u64::from(1000 / HW_FPS)));
+    }
+    Err("the encoder never produced a keyframe".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hardware(
+    stream: Conn,
+    stop: &AtomicBool,
+    mut pipeline: Pipeline,
+    first: extender_h264::Split,
+    (width, height): (u32, u32),
+    focus: Option<&Watcher>,
+    screen: (f64, f64, f64, f64),
+    follows: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = BufWriter::new(stream);
+    protocol::write_framed(
+        &mut out,
+        &Message::StreamStart {
+            width,
+            height,
+            codec: Codec::H264,
+            parameter_sets: first.parameter_sets,
+        },
+    )?;
+    if follows {
+        protocol::write_framed(&mut out, &Message::PointerFollowsTaps)?;
+    }
+    let mut pts: i64 = 0;
+    let mut send = |out: &mut BufWriter<Conn>, keyframe, data| -> std::io::Result<()> {
+        protocol::write_framed(
+            out,
+            &Message::Frame { pts_value: pts, pts_timescale: HW_FPS as i32, keyframe, data },
+        )?;
+        pts += 1;
+        out.flush()
+    };
+    send(&mut out, true, first.frame_data)?;
+
+    let frame_dur = Duration::from_micros(u64::from(1_000_000 / HW_FPS));
+    let mut sent_focus = None;
+    let mut last = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let t0 = Instant::now();
+        if let Some(watch) = focus {
+            send_focus(&mut out, watch, screen, &mut sent_focus)?;
+        }
+        // an idle screen still gets the odd frame
+        if let Some(data) = pipeline.next_frame(last.elapsed() > Duration::from_millis(500))? {
+            last = Instant::now();
+            let split = extender_h264::split_annex_b(&data);
+            if !split.frame_data.is_empty() {
+                send(&mut out, split.keyframe, split.frame_data)?;
+            }
+        }
         if let Some(rem) = frame_dur.checked_sub(t0.elapsed()) {
             thread::sleep(rem);
         }

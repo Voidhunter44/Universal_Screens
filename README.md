@@ -95,12 +95,11 @@ abandoned.
 
 ## Status — outstanding / needed
 
-**In progress (working tree):**
-- **Hardware H.264 encode** (DXGI Desktop Duplication + Media Foundation MFT) for
-  the PC→client stream — `stream_hw.rs` + the MF Cargo features are scaffolded but
-  incomplete (build is mid-edit until `stream_hw.rs` lands). Removes the current
-  720p downscale workaround (the software encoder is CPU-bound, so the stream is
-  capped at ≤1280px long-side to stay smooth).
+**Needs a run on real hardware:**
+- **Hardware H.264 encode** (`crates/host-windows/src/stream_hw.rs`, DXGI Desktop
+  Duplication + Media Foundation). 60 fps up to the client's screen size, with
+  openh264 at 720p30 as the fallback. `SCREENS_SOFTWARE_ENCODER=1` forces the old
+  path.
 
 **Queued (background tasks):**
 - **Phone → PC streaming** — present the phone's screen on the projector for live

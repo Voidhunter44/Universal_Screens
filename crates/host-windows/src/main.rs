@@ -16,6 +16,7 @@ mod notify;
 mod qr;
 mod snapshot;
 mod stream;
+mod stream_hw;
 mod wifi;
 mod winlist;
 
@@ -179,7 +180,7 @@ pub(crate) fn serve_loop(
                                  brute-forced for the PIN — update that app"
                             );
                         }
-                        if let Some((platform, mode, name, version)) =
+                        if let Some((platform, mode, name, version, long_side)) =
                             read_hello(&mut conn, &peer, expected_pin, &mut guard)
                         {
                             let _ = conn.end_handshake();
@@ -194,7 +195,7 @@ pub(crate) fn serve_loop(
                             }
                             // The display stays awake until the session ends (awake.rs).
                             let _awake = awake::Awake::hold();
-                            if let Err(e) = serve(conn, mode, version) {
+                            if let Err(e) = serve(conn, mode, version, long_side) {
                                 on_event(HostEvent::Error(format!("session with {peer} ended: {e}")));
                             }
                             on_event(HostEvent::Disconnected(peer));
@@ -224,14 +225,14 @@ pub(crate) fn serve_loop(
 /// the same way the macOS host does. Returns the client's [`ClientPlatform`],
 /// mode and name (its device name, or its platform's label when it sent none —
 /// for the paired-devices list), or `None` (and logs) on a missing or garbled
-/// hello so the caller skips this client. The advertised size is irrelevant
-/// here — without capture there's no display geometry to size.
+/// hello so the caller skips this client. The last value is the long side of
+/// the client's screen, which caps the hardware stream.
 fn read_hello(
     stream: &mut Conn,
     peer: &str,
     expected_pin: u32,
     guard: &mut PinGuard,
-) -> Option<(ClientPlatform, CaptureMode, String, u32)> {
+) -> Option<(ClientPlatform, CaptureMode, String, u32, u32)> {
     let hello: ClientHello = match protocol::read_framed(stream) {
         Ok(h) => h,
         Err(e) => {
@@ -266,7 +267,8 @@ fn read_hello(
         "client {peer} hello: {}x{}, mode {:?}, platform {:?}, device {name:?}",
         hello.width, hello.height, hello.capture_mode, hello.platform
     );
-    Some((hello.platform, hello.capture_mode, name, hello.protocol_version))
+    let long_side = hello.width.max(hello.height);
+    Some((hello.platform, hello.capture_mode, name, hello.protocol_version, long_side))
 }
 
 /// A request to the snapshot thread (which owns the downstream writer).
@@ -290,7 +292,12 @@ enum SnapReq {
 ///
 /// `version` is the client's protocol version, which decides what else it may
 /// be sent (where typing lands, a request for its keyboard).
-fn serve(stream: Conn, mode: CaptureMode, version: u32) -> Result<(), Box<dyn std::error::Error>> {
+fn serve(
+    stream: Conn,
+    mode: CaptureMode,
+    version: u32,
+    long_side: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = stream.set_nodelay(true); // disable Nagle — low latency for input
 
     // A second handle on the socket carries everything downstream; the worker
@@ -304,7 +311,7 @@ fn serve(stream: Conn, mode: CaptureMode, version: u32) -> Result<(), Box<dyn st
         serve_clicker(stream, writer)
     } else {
         // VirtualDisplay = extend (capture a secondary/virtual monitor); else mirror.
-        serve_mirror(stream, writer, mode == CaptureMode::VirtualDisplay, version)
+        serve_mirror(stream, writer, mode == CaptureMode::VirtualDisplay, version, long_side)
     }
 }
 
@@ -358,6 +365,7 @@ fn serve_mirror(
     writer: Conn,
     extend: bool,
     version: u32,
+    long_side: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = stop.clone();
@@ -374,7 +382,9 @@ fn serve_mirror(
     let follows = protocol::sends_pointer_follows(version);
     let stream_thread = {
         let place = place.clone();
-        thread::spawn(move || stream::run(writer, &stop_worker, extend, watcher, &place, follows))
+        thread::spawn(move || {
+            stream::run(writer, &stop_worker, extend, watcher, &place, follows, long_side)
+        })
     };
 
     let mut input = stream;

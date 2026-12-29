@@ -51,6 +51,15 @@ windows = { version = "0.62", features = [
     "Foundation",
     "Win32_System_Com",
     "Foundation_Collections",
+    # Hardware mirroring (src/stream_hw.rs).
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }
 # Snapshots: encode the captured screen to JPEG. PNG: decode the embedded UNI·SIM
 # logo for the connection QR.
