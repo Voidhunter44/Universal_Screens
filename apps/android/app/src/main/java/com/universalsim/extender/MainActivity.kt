@@ -901,7 +901,7 @@ fun ConnectScreen(
     var saved by remember { mutableStateOf(ConnectionStore.load(context)) }
     var showHidden by remember { mutableStateOf(false) }
     var joinStatus by remember { mutableStateOf<String?>(null) }
-    val camera = remember { hasCamera(context) }
+    val camera = remember { hasCamera(context) && !isTv(context) } // some TV boxes claim a camera
     // nothing to scan with, so typing the address is the main way in
     var showAdvanced by remember { mutableStateOf(!camera) }
     // "Cast to a browser": inline manual code entry under Advanced (the QR /
