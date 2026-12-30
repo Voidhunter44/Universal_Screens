@@ -9,10 +9,16 @@
 //! client wraps it with `openh264` + `wgpu`, and a future iOS/Android shell wraps
 //! it with the platform decoder and a touch UI (see `docs/M5-mobile-remote-control.md`).
 
+mod queue;
+
+use queue::EventQueue;
+
 use std::io::{self, BufReader};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -152,9 +158,10 @@ pub enum StreamEvent {
     PointerFollowsTaps,
 }
 
-impl From<Message> for StreamEvent {
-    fn from(msg: Message) -> Self {
-        match msg {
+impl StreamEvent {
+    /// `None` for messages the session handles itself.
+    fn from_message(msg: Message) -> Option<Self> {
+        Some(match msg {
             Message::StreamStart { width, height, codec, parameter_sets } => {
                 StreamEvent::Start { width, height, codec, parameter_sets }
             }
@@ -169,18 +176,23 @@ impl From<Message> for StreamEvent {
             Message::Focus { x, y, w, h } => StreamEvent::Focus { x, y, w, h },
             Message::OpenKeyboard => StreamEvent::OpenKeyboard,
             Message::PointerFollowsTaps => StreamEvent::PointerFollowsTaps,
-        }
+            Message::FlowControl => return None,
+        })
     }
 }
 
 /// A live client session. Connecting spawns two detached background threads — one
-/// reading the downstream stream into the [`events`](Session::events) channel,
-/// one draining the caller's input channel onto the socket — so the caller only
-/// polls events and pushes input. The reader exits on host disconnect (or when
+/// reading the downstream stream into a queue for
+/// [`next_event`](Session::next_event), one writing the caller's input onto the
+/// socket — so the caller only takes events and pushes input. The reader exits on host disconnect (or when
 /// the session is dropped, which shuts the socket down); the writer exits when
 /// the caller drops its input `Sender`.
 pub struct Session {
-    events: Receiver<StreamEvent>,
+    events: Arc<EventQueue>,
+    /// Shares the writer with the caller's input, for [`Input::FrameAck`].
+    outgoing: Sender<Input>,
+    /// Set once the host says it counts acks.
+    flow_control: Arc<AtomicBool>,
     /// A spare handle on the socket, used only to force the reader's blocking
     /// read to return when the session is dropped.
     shutdown: Conn,
@@ -262,35 +274,50 @@ impl Session {
         // `Drop` unblock the reader.
         let input_stream = conn.try_clone()?;
         let shutdown = conn.try_clone()?;
-        thread::spawn(move || write_input(input_stream, input_rx));
-
-        let (event_tx, events) = mpsc::channel();
+        let (outgoing, outgoing_rx) = mpsc::channel();
+        thread::spawn(move || write_input(input_stream, outgoing_rx));
+        let forward = outgoing.clone();
         thread::spawn(move || {
-            let mut reader = BufReader::new(conn);
-            // Stop on EOF, a decode/socket error, or once the consumer has dropped
-            // the events receiver (`send` then fails).
-            while let Ok(msg) = protocol::read_framed::<_, Message>(&mut reader) {
-                if event_tx.send(StreamEvent::from(msg)).is_err() {
+            while let Ok(input) = input_rx.recv() {
+                if forward.send(input).is_err() {
                     break;
                 }
             }
         });
 
-        Ok(Session { events, shutdown })
+        let events = Arc::new(EventQueue::default());
+        let flow_control = Arc::new(AtomicBool::new(false));
+        let (queue, flow) = (Arc::clone(&events), Arc::clone(&flow_control));
+        thread::spawn(move || {
+            let mut reader = BufReader::new(conn);
+            // Stop on EOF or a decode/socket error (dropping the session shuts
+            // the socket, which is one).
+            while let Ok(msg) = protocol::read_framed::<_, Message>(&mut reader) {
+                match StreamEvent::from_message(msg) {
+                    Some(event) => queue.push(event),
+                    None => flow.store(true, Ordering::Release),
+                }
+            }
+            queue.close();
+        });
+
+        Ok(Session { events, outgoing, flow_control, shutdown })
     }
 
     /// Block until the next stream event, returning `None` once the stream ends
     /// (host disconnected). Suitable for a dedicated consumer thread.
+    ///
+    /// Taking a frame tells the host there is room for another, so a consumer
+    /// that decodes more slowly gets fewer frames rather than older ones.
     #[must_use]
     pub fn next_event(&self) -> Option<StreamEvent> {
-        self.events.recv().ok()
-    }
-
-    /// The raw events receiver, for callers that want `try_recv`, `iter`, or to
-    /// select across channels themselves.
-    #[must_use]
-    pub fn events(&self) -> &Receiver<StreamEvent> {
-        &self.events
+        let (event, done) = self.events.pop()?;
+        if let Some(frames) = done {
+            if self.flow_control.load(Ordering::Acquire) {
+                let _ = self.outgoing.send(Input::FrameAck { frames });
+            }
+        }
+        Some(event)
     }
 }
 

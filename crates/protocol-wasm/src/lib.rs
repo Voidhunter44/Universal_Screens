@@ -192,6 +192,7 @@ impl DecodedMessage {
             Message::Focus { .. } => "Focus",
             Message::OpenKeyboard => "OpenKeyboard",
             Message::PointerFollowsTaps => "PointerFollowsTaps",
+            Message::FlowControl => "FlowControl",
         }
         .to_string()
     }

@@ -36,7 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use extender_focus_watch::Watcher;
-use extender_protocol::{self as protocol, Codec, Message};
+use extender_protocol::{self as protocol, Codec, FlowWindow, Message};
 use crate::capture::{self, Region};
 use crate::vdisplay::VirtualScreen;
 use extender_transport::Conn;
@@ -117,6 +117,7 @@ pub(crate) fn run(
     focus: Option<Arc<Watcher>>,
     place: &Placement,
     follows: bool,
+    flow: Option<Arc<FlowWindow>>,
 ) {
     // ⚠️ Bound to a named local, not a temporary: dropping the `VirtualScreen`
     // is what shrinks the desktop again, so it has to outlive the whole stream
@@ -137,7 +138,7 @@ pub(crate) fn run(
     };
     let area = virtual_screen.as_ref().map(VirtualScreen::region);
 
-    if let Err(e) = run_inner(stream, stop, area, focus.as_deref(), place, follows) {
+    if let Err(e) = run_inner(stream, stop, area, focus.as_deref(), place, follows, flow.as_deref()) {
         extender_host_ui::log::warn(format_args!("screen stream ended: {e}"));
     }
 }
@@ -149,6 +150,7 @@ fn run_inner(
     focus: Option<&Watcher>,
     place: &Placement,
     follows: bool,
+    flow: Option<&FlowWindow>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Learn the display size from a first capture; H.264 needs even dimensions.
     let (cap_w, cap_h, _) = capture::grab_bgra_of(area).ok_or("screen capture failed")?;
@@ -188,6 +190,7 @@ fn run_inner(
     let mut out = BufWriter::new(stream);
     let mut started = false;
     let mut pts: i64 = 0;
+    let mut sent_at = Instant::now();
     let frame_dur = Duration::from_millis(u64::from(1000 / FPS));
     let mut scratch = extender_h264::Scratch::new();
     let mut misses: u32 = 0;
@@ -210,6 +213,12 @@ fn run_inner(
                 protocol::write_framed(&mut out, &Message::OpenKeyboard)?;
                 out.flush()?;
             }
+        }
+
+        // The client is behind: wait, then grab whatever is on screen by then.
+        if flow.is_some_and(|f| !f.ready(sent_at.elapsed())) {
+            thread::sleep(Duration::from_millis(2));
+            continue;
         }
 
         let Some((cw, ch, bgra)) = capture::grab_bgra_of(area) else {
@@ -264,6 +273,9 @@ fn run_inner(
             if follows {
                 protocol::write_framed(&mut out, &Message::PointerFollowsTaps)?;
             }
+            if flow.is_some() {
+                protocol::write_framed(&mut out, &Message::FlowControl)?;
+            }
             started = true;
         }
         protocol::write_framed(
@@ -277,6 +289,10 @@ fn run_inner(
         )?;
         out.flush()?;
         pts += 1;
+        sent_at = Instant::now();
+        if let Some(f) = flow {
+            f.sent();
+        }
 
         if let Some(rem) = frame_dur.checked_sub(t0.elapsed()) {
             thread::sleep(rem);

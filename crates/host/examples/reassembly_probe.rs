@@ -138,7 +138,8 @@ fn decode_from_wire(wire: &[u8]) -> Result<usize, Box<dyn std::error::Error>> {
             | Message::WindowList { .. }
             | Message::Focus { .. }
             | Message::OpenKeyboard
-            | Message::PointerFollowsTaps => {}
+            | Message::PointerFollowsTaps
+            | Message::FlowControl => {}
         }
     }
 

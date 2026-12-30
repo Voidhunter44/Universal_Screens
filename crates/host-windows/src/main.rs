@@ -372,13 +372,23 @@ fn serve_mirror(
     // puts the pointer there; the phone is told it may tap to click.
     let place: stream::Placement = Arc::default();
     let follows = protocol::sends_pointer_follows(version);
+    let flow = protocol::sends_flow_control(version).then(Arc::<protocol::FlowWindow>::default);
     let stream_thread = {
         let place = place.clone();
-        thread::spawn(move || stream::run(writer, &stop_worker, extend, watcher, &place, follows))
+        let flow = flow.clone();
+        thread::spawn(move || {
+            stream::run(writer, &stop_worker, extend, watcher, &place, follows, flow)
+        })
     };
 
     let mut input = stream;
     while let Some(event) = extender_host_ui::log::next_input(&mut input) {
+        if let Input::FrameAck { frames } = event {
+            if let Some(flow) = &flow {
+                flow.ack(frames);
+            }
+            continue;
+        }
         let click_done = matches!(event, Input::MouseButton { button: Button::Left, pressed: false });
         if let Input::MouseMove { x, y } = event {
             if let Some(screen) = place.lock().ok().and_then(|s| *s) {
@@ -610,7 +620,7 @@ fn inject(input: Input) {
         // ignored here.
         Input::MouseMove { .. } | Input::Touch { .. } | Input::Gesture(_) => {}
         // Handled in serve() (control requests, not injectable events).
-        Input::ScanDeck | Input::ListWindows | Input::FocusWindow { .. } | Input::PlaceDisplay { .. } => {}
+        Input::ScanDeck | Input::ListWindows | Input::FocusWindow { .. } | Input::PlaceDisplay { .. } | Input::FrameAck { .. } => {}
     }
 }
 

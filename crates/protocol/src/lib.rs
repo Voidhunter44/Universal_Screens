@@ -4,6 +4,7 @@
 //! same protocol code compiles on every host and client.
 
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,9 @@ use serde::{Deserialize, Serialize};
 /// sends only to a client whose hello says v11 or later ([`sends_focus`]). v12
 /// added [`Message::OpenKeyboard`], likewise only for v12+ ([`sends_keyboard`]).
 /// v13 added [`Message::PointerFollowsTaps`], only for v13+ ([`sends_pointer_follows`]).
-pub const PROTOCOL_VERSION: u32 = 13;
+/// v14 added [`Message::FlowControl`], only for v14+ ([`sends_flow_control`]),
+/// and [`Input::FrameAck`], which a client sends only after seeing it.
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// The first protocol version whose clients understand [`Message::Focus`].
 pub const FOCUS_SINCE: u32 = 11;
@@ -68,6 +71,56 @@ pub const POINTER_FOLLOWS_SINCE: u32 = 13;
 /// [`Message::PointerFollowsTaps`] (see the warning on [`sends_focus`]).
 pub fn sends_pointer_follows(protocol_version: u32) -> bool {
     protocol_version >= POINTER_FOLLOWS_SINCE
+}
+
+/// The first protocol version whose clients understand [`Message::FlowControl`].
+pub const FLOW_CONTROL_SINCE: u32 = 14;
+
+/// Whether a client that said `protocol_version` in its hello may be sent
+/// [`Message::FlowControl`] (see the warning on [`sends_focus`]).
+pub fn sends_flow_control(protocol_version: u32) -> bool {
+    protocol_version >= FLOW_CONTROL_SINCE
+}
+
+/// How many frames a host lets the client fall behind before it stops capturing.
+pub const FRAMES_IN_FLIGHT: u64 = 5;
+
+/// Send one frame anyway after this long without room, in case the client has
+/// stopped acknowledging.
+const STALL_PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A host's count of frames the client has not taken yet. When it is full the
+/// host skips capturing, so the next frame it encodes shows the screen as it is
+/// then and nothing piles up on the way. Skipping before the encoder (never
+/// after) keeps every P-frame's reference on the wire.
+#[derive(Debug, Default)]
+pub struct FlowWindow {
+    sent: AtomicU64,
+    acked: AtomicU64,
+    /// Off until the first ack, so a client that never acks is not throttled.
+    active: AtomicBool,
+}
+
+impl FlowWindow {
+    /// A frame went onto the wire.
+    pub fn sent(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// [`Input::FrameAck`] arrived: the client is done with `frames` in total.
+    pub fn ack(&self, frames: u64) {
+        self.acked.fetch_max(frames, Ordering::Relaxed);
+        self.active.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether to send another frame, `idle` after the last one.
+    pub fn ready(&self, idle: std::time::Duration) -> bool {
+        let behind = self
+            .sent
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.acked.load(Ordering::Relaxed));
+        !self.active.load(Ordering::Relaxed) || behind < FRAMES_IN_FLIGHT || idle >= STALL_PROBE
+    }
 }
 
 /// Video codec used for the encoded frame stream.
@@ -164,6 +217,10 @@ pub enum Message {
     /// absolute positions (Windows and Linux did before v13). Appended last;
     /// only for v13+ clients ([`sends_pointer_follows`]).
     PointerFollowsTaps,
+    /// This host counts [`Input::FrameAck`]s. Sent once, after
+    /// [`Message::StreamStart`]. Appended last; only for v14+ clients
+    /// ([`sends_flow_control`]).
+    FlowControl,
 }
 
 /// [`Message::Focus`]'s unit: the frame's width (or height) is this many.
@@ -276,6 +333,10 @@ pub enum Input {
     /// ⚠️ A host older than this variant fails to decode it and stops reading
     /// input for the session, so a client sends it only when the user asks.
     PlaceDisplay { side: DisplaySide },
+    /// The client is done with this many [`Message::Frame`]s since the stream
+    /// began (taken for decoding, or dropped as stale). Sent only to a host
+    /// that sent [`Message::FlowControl`]; an older one would fail to decode it.
+    FrameAck { frames: u64 },
 }
 
 /// Where a second screen sits relative to the host's main display.
@@ -891,5 +952,34 @@ mod tests {
     fn parameter_sets_become_annex_b() {
         let out = annex_b_parameter_sets(&[vec![0x67, 0x42], vec![0x68, 0xce]]);
         assert_eq!(out, vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce]);
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_client_that_never_acks_is_not_held_back() {
+        let w = FlowWindow::default();
+        for _ in 0..100 {
+            w.sent();
+        }
+        assert!(w.ready(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_window_closes_and_reopens() {
+        let w = FlowWindow::default();
+        w.ack(0);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            assert!(w.ready(Duration::ZERO));
+            w.sent();
+        }
+        assert!(!w.ready(Duration::ZERO));
+        assert!(w.ready(STALL_PROBE));
+        w.ack(1);
+        assert!(w.ready(Duration::ZERO));
     }
 }

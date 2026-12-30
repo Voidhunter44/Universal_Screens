@@ -509,6 +509,8 @@ fn inject(
         Input::ScanDeck | Input::ListWindows | Input::FocusWindow { .. } => {}
         // Handled in `receive_and_inject`, which knows the display and device.
         Input::PlaceDisplay { .. } => {}
+        // This host never sends `FlowControl`.
+        Input::FrameAck { .. } => {}
     }
 }
 
