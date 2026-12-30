@@ -348,7 +348,7 @@ fn the_mirror_streams_decodable_frames_of_the_painted_screen() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
-    let host = std::thread::spawn(move || crate::stream::run(Conn::Plain(server), &stop_worker, &crate::stream::StreamRequest::mirror(), None, &Arc::default(), false));
+    let host = std::thread::spawn(move || crate::stream::run(Conn::Plain(server), &stop_worker, &crate::stream::StreamRequest::mirror(), None, &Arc::default(), false, None));
 
     // 1. The stream must open with geometry a client can size a surface from.
     let start: Message = protocol::read_framed(&mut client).expect("StreamStart arrives");
@@ -412,6 +412,55 @@ fn the_mirror_streams_decodable_frames_of_the_painted_screen() {
             break;
         }
     }
+    host.join().expect("the stream thread exits");
+}
+
+/// A client that stops acking gets the window's worth of frames and no more.
+#[test]
+fn the_mirror_stops_when_the_client_falls_behind() {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use extender_protocol::{self as protocol, FlowWindow, Message};
+    use extender_transport::Conn;
+
+    let Some(_display) = x11_ready() else { return };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let mut client = TcpStream::connect(addr).expect("connect loopback");
+    let (server, _) = listener.accept().expect("accept loopback");
+    client
+        .set_read_timeout(Some(Duration::from_millis(1200)))
+        .expect("read timeout");
+
+    let flow = Arc::new(FlowWindow::default());
+    flow.ack(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_worker, window) = (Arc::clone(&stop), Arc::clone(&flow));
+    let host = std::thread::spawn(move || {
+        let req = crate::stream::StreamRequest::mirror();
+        crate::stream::run(Conn::Plain(server), &stop_worker, &req, None, &Arc::default(), false, Some(window))
+    });
+
+    // Frames until the host goes quiet (the read times out before the probe).
+    let mut frames = |client: &mut TcpStream| {
+        let mut n = 0;
+        while let Ok(msg) = protocol::read_framed::<_, Message>(client) {
+            n += u64::from(matches!(msg, Message::Frame { .. }));
+            assert!(n <= protocol::FRAMES_IN_FLIGHT, "the host kept sending");
+        }
+        n
+    };
+    assert_eq!(frames(&mut client), protocol::FRAMES_IN_FLIGHT);
+
+    // An ack makes room again.
+    flow.ack(2);
+    assert_eq!(frames(&mut client), 2);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = client.shutdown(std::net::Shutdown::Both);
     host.join().expect("the stream thread exits");
 }
 
@@ -666,7 +715,7 @@ fn asking_for_a_second_screen_streams_the_second_screen() {
         label: "test phone".to_owned(),
     };
     let host =
-        std::thread::spawn(move || crate::stream::run(Conn::Plain(server), &stop_worker, &req, None, &Arc::default(), false));
+        std::thread::spawn(move || crate::stream::run(Conn::Plain(server), &stop_worker, &req, None, &Arc::default(), false, None));
 
     let start: Message = protocol::read_framed(&mut client).expect("StreamStart arrives");
     let Message::StreamStart { width, height, .. } = start else {
